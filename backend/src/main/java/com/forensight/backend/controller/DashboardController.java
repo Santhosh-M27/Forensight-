@@ -55,6 +55,7 @@ public class DashboardController {
             }
 
             AnalysisResult analysis = latest.get();
+            if (!analysis.hasCurrentAssessment()) continue;
             String result = analysis.getResult() == null
                     ? ""
                     : analysis.getResult().trim().toUpperCase();

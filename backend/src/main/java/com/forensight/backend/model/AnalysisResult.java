@@ -7,6 +7,16 @@ import org.springframework.data.mongodb.core.mapping.Document;
 
 @Document(collection = "analysis_results")
 public class AnalysisResult {
+    public static final String CURRENT_SCORING_VERSION = "2";
+    private String scoringVersion;
+    public boolean hasCurrentAssessment() {
+        return truForAvailable && finalScore != null
+                && (!elaSupported || CURRENT_SCORING_VERSION.equals(scoringVersion));
+    }
+
+    public String getScoringVersion() { return scoringVersion; }
+    public void setScoringVersion(String scoringVersion) { this.scoringVersion = scoringVersion; }
+
 
     @Id
     private String id;

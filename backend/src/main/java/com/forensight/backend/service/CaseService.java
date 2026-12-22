@@ -22,7 +22,17 @@ public class CaseService {
     }
 
     public Case createCase(Case caseData) {
-        return caseRepository.save(caseData);
+        if (caseData == null || caseData.getTitle() == null || caseData.getTitle().isBlank()
+                || caseData.getTitle().trim().length() > 200) {
+            throw new IllegalArgumentException("Case title must contain 1–200 characters.");
+        }
+        String description = caseData.getDescription() == null ? "" : caseData.getDescription().trim();
+        if (description.length() > 4000) throw new IllegalArgumentException("Description exceeds 4000 characters.");
+        String status = caseData.getStatus() == null ? "OPEN" : caseData.getStatus();
+        if (!java.util.Set.of("OPEN", "IN_PROGRESS", "CLOSED").contains(status)) {
+            throw new IllegalArgumentException("Invalid case status.");
+        }
+        return caseRepository.save(new Case(caseData.getTitle().trim(), description, status));
     }
 
     public List<Case> getAllCases() {

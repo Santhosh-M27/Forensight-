@@ -1,6 +1,7 @@
 package com.forensight.backend.model;
 
 import java.util.Map;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 
 public class ForensicReport {
     private String evidenceId;
@@ -8,6 +9,9 @@ public class ForensicReport {
     private String fileName;
     private String fileType;
     private long fileSize;
+    private String sha256;
+    public String getSha256() { return sha256; }
+    public void setSha256(String sha256) { this.sha256 = sha256; }
     private String originalImage;
     private String elaImage;
     private String truforImage;
@@ -38,12 +42,16 @@ public class ForensicReport {
     public void setFileType(String fileType) { this.fileType = fileType; }
     public long getFileSize() { return fileSize; }
     public void setFileSize(long fileSize) { this.fileSize = fileSize; }
+    @JsonIgnore
     public String getOriginalImage() { return originalImage; }
     public void setOriginalImage(String originalImage) { this.originalImage = originalImage; }
+    @JsonIgnore
     public String getElaImage() { return elaImage; }
     public void setElaImage(String elaImage) { this.elaImage = elaImage; }
+    @JsonIgnore
     public String getTruforImage() { return truforImage; }
     public void setTruforImage(String truforImage) { this.truforImage = truforImage; }
+    @JsonIgnore
     public String getTruforConfidenceImage() { return truforConfidenceImage; }
     public void setTruforConfidenceImage(String truforConfidenceImage) { this.truforConfidenceImage = truforConfidenceImage; }
     public String getResult() { return result; }

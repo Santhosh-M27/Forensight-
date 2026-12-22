@@ -156,17 +156,7 @@ public class ElaAnalysisService {
 
                 result = "SUSPICIOUS";
 
-                /*
-                 * Confidence increases as the difference
-                 * becomes larger.
-                 */
-                confidence =
-                        Math.min(
-                                averageDifference
-                                        / SUSPICIOUS_THRESHOLD,
-                                1.0
-                        );
-
+                confidence = authenticityIndicator(averageDifference);
 
                 explanation =
                         "Significant JPEG compression differences "
@@ -184,20 +174,7 @@ public class ElaAnalysisService {
 
                 result = "LIKELY_AUTHENTIC";
 
-                /*
-                 * Lower ELA difference means higher confidence
-                 * for this initial screening.
-                 */
-                confidence =
-                        Math.max(
-                                0.0,
-                                1.0 -
-                                        (
-                                                averageDifference
-                                                        / SUSPICIOUS_THRESHOLD
-                                        )
-                        );
-
+                confidence = authenticityIndicator(averageDifference);
 
                 explanation =
                         "No significant JPEG compression "
@@ -236,6 +213,14 @@ public class ElaAnalysisService {
         }
     }
 
+
+    /** Supporting authenticity indicator, not a probability. Never rewards larger differences. */
+    static double authenticityIndicator(double averageDifference) {
+        if (!Double.isFinite(averageDifference) || averageDifference < 0) {
+            throw new IllegalArgumentException("Invalid ELA difference");
+        }
+        return Math.max(0.0, 1.0 - averageDifference / SUSPICIOUS_THRESHOLD);
+    }
 
     // =========================================================
     // SAVE IMAGE AS JPEG

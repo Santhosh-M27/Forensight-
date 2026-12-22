@@ -19,9 +19,11 @@ public class AnalysisController {
     public ResponseEntity<AnalysisResult> analyzeEvidence(
             @PathVariable String evidenceId) {
 
-        return ResponseEntity.ok(
-                analysisService.analyzeEvidence(evidenceId)
-        );
+        try {
+            return ResponseEntity.ok(analysisService.analyzeEvidence(evidenceId));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.notFound().build();
+        }
     }
 
     @GetMapping("/{evidenceId}")

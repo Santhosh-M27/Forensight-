@@ -1,7 +1,11 @@
 import './style.css';
+import { hasCurrentAssessment, isLegacyCombined, scoringLabel, statusClass } from './analysisPresentation.js';
 
 const API = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8080' : '')).replace(/\/$/, '');
 let authHeader = '';
+let sessionEpoch = 0;
+const assetUrls = new Map();
+let previewUrl = '';
 
 const state = {
   cases: [],
@@ -291,15 +295,16 @@ function setBackendStatus(online, text) {
 }
 
 async function request(path, options = {}) {
+  const epoch = sessionEpoch;
   const response = await authorizedFetch(path, options);
   if (response.status === 401) {
-    authHeader = '';
-    showLoginGate('Your sign-in expired. Please sign in again.');
+    signOut('Your sign-in expired. Please sign in again.');
   }
   const contentType = response.headers.get('content-type') || '';
   const body = contentType.includes('application/json')
     ? await response.json().catch(() => null)
     : await response.text().catch(() => '');
+  if (epoch !== sessionEpoch) throw new Error('Session changed.');
 
   if (!response.ok) {
     const message = body && typeof body === 'object' && body.message
@@ -314,9 +319,12 @@ async function request(path, options = {}) {
 }
 
 async function authorizedFetch(path, options = {}) {
+  const epoch = sessionEpoch;
   const headers = new Headers(options.headers || {});
   if (authHeader) headers.set('Authorization', authHeader);
-  return fetch(`${API}${path}`, { ...options, headers });
+  const response = await fetch(`${API}${path}`, { ...options, headers, cache: 'no-store' });
+  if (epoch !== sessionEpoch) throw new Error('Session changed.');
+  return response;
 }
 
 function showLoginGate(message = '') {
@@ -353,6 +361,7 @@ async function signIn(event) {
         : `The backend returned ${response.status}.`;
       return;
     }
+    sessionEpoch++;
     authHeader = candidate;
     qs('#loginPassword').value = '';
     showWorkspace();
@@ -363,7 +372,9 @@ async function signIn(event) {
   }
 }
 
-function signOut() {
+function signOut(message = '') {
+  if (typeof message !== 'string') message = '';
+  sessionEpoch++;
   authHeader = '';
   state.cases = [];
   state.evidence = [];
@@ -373,23 +384,47 @@ function signOut() {
   state.analysis = null;
   state.metadata = {};
   state.dashboard = {};
-  showLoginGate();
+  showFile(null);
+  qs('#fileInput').value = '';
+  for (const url of assetUrls.values()) URL.revokeObjectURL(url);
+  assetUrls.clear();
+  qs('#caseDetail').innerHTML = '';
+  qs('#analysisView').innerHTML = '';
+  qs('#analysisProgress').classList.add('hidden');
+  for (const id of ['statCases','statEvidence','statAnalyzed','statAuthentic','statManipulated','statHighRisk']) qs('#' + id).textContent = '—';
+  qsa('.modal-backdrop').forEach(modal => modal.classList.add('hidden'));
+  renderRecentCases();
+  renderCaseBrowser();
+  updateCaseBanner();
+  renderCaseDetail();
+  renderAnalysis();
+  showLoginGate(message);
 }
 
 function hydrateProtectedAssets() {
+  for (const [element, url] of assetUrls) {
+    if (!element.isConnected) {
+      URL.revokeObjectURL(url);
+      assetUrls.delete(element);
+    }
+  }
   if (!authHeader) return;
+  const epoch = sessionEpoch;
 
   root.querySelectorAll('img[data-api-asset]:not([data-api-loading])').forEach(async (image) => {
     image.dataset.apiLoading = 'true';
     try {
       const response = await authorizedFetch(image.dataset.apiAsset);
       if (response.status === 401) {
-        authHeader = '';
-        showLoginGate('Your sign-in expired. Please sign in again.');
+        signOut('Your sign-in expired. Please sign in again.');
         return;
       }
       if (!response.ok) throw new Error('Asset request failed');
-      image.src = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      if (epoch !== sessionEpoch || !image.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      assetUrls.set(image, url);
+      image.src = url;
     } catch {
       image.classList.add('image-error');
     }
@@ -400,12 +435,15 @@ function hydrateProtectedAssets() {
     try {
       const response = await authorizedFetch(link.dataset.apiAssetLink);
       if (response.status === 401) {
-        authHeader = '';
-        showLoginGate('Your sign-in expired. Please sign in again.');
+        signOut('Your sign-in expired. Please sign in again.');
         return;
       }
       if (!response.ok) throw new Error('Asset request failed');
-      link.href = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      if (epoch !== sessionEpoch || !link.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      assetUrls.set(link, url);
+      link.href = url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
     } catch {
@@ -465,12 +503,14 @@ function openConfirm(title, message, onConfirm) {
 
 async function checkHealth() {
   try {
-    await request('/api/health');
+    const health = await request('/api/health');
+    qs('#healthAi').textContent = health.trufor === 'CONFIGURED' ? 'Configured' : 'Disabled';
     setBackendStatus(true, 'API reachable');
     qs('#healthApi').textContent = 'Online';
     qs('#healthApiDot').className = 'health-dot online';
   } catch {
-    setBackendStatus(false, 'Start Spring Boot on :8080');
+    qs('#healthAi').textContent = 'Unknown';
+    setBackendStatus(false, 'API or database unavailable');
     qs('#healthApi').textContent = 'Offline';
     qs('#healthApiDot').className = 'health-dot offline';
   }
@@ -483,7 +523,6 @@ async function checkHealth() {
     qs('#healthDb').textContent = 'Unavailable';
     qs('#healthDbDot').className = 'health-dot offline';
   }
-  qs('#healthAi').textContent = 'Optional';
   qs('#healthAiDot').className = 'health-dot';
 }
 
@@ -513,7 +552,7 @@ function renderRecentCases() {
     <button class="case-row" data-case-id="${escapeHtml(item.id)}">
       <div class="case-row-icon">▣</div>
       <div class="case-row-main"><strong>${escapeHtml(item.title || 'Untitled case')}</strong><span>${escapeHtml(item.description || 'No description')}</span></div>
-      <span class="status-pill ${String(item.status || 'OPEN').toLowerCase()}">${escapeHtml(item.status || 'OPEN')}</span>
+      <span class="status-pill ${statusClass(item.status || 'OPEN')}">${escapeHtml(item.status || 'OPEN')}</span>
     </button>
   `).join('');
 
@@ -563,7 +602,7 @@ function renderCaseBrowser() {
     <button class="case-browser-row ${item.id === state.selectedCaseId ? 'selected' : ''}" data-case-id="${escapeHtml(item.id)}">
       <div class="case-row-icon">▣</div>
       <div class="case-row-main"><strong>${escapeHtml(item.title || 'Untitled case')}</strong><span>${escapeHtml(item.description || 'No description')}</span></div>
-      <span class="status-pill ${String(item.status || 'OPEN').toLowerCase()}">${escapeHtml(item.status || 'OPEN')}</span>
+      <span class="status-pill ${statusClass(item.status || 'OPEN')}">${escapeHtml(item.status || 'OPEN')}</span>
     </button>
   `).join('');
 
@@ -610,7 +649,7 @@ function updateCaseBanner() {
     banner.innerHTML = '<div class="case-banner-empty">Select an investigation before uploading evidence.</div>';
     return;
   }
-  banner.innerHTML = `<div class="case-banner-icon">▣</div><div><span>ATTACHED TO CASE</span><strong>${escapeHtml(chosen.title || 'Untitled case')}</strong></div><span class="status-pill ${String(chosen.status || 'OPEN').toLowerCase()}">${escapeHtml(chosen.status || 'OPEN')}</span>`;
+  banner.innerHTML = `<div class="case-banner-icon">▣</div><div><span>ATTACHED TO CASE</span><strong>${escapeHtml(chosen.title || 'Untitled case')}</strong></div><span class="status-pill ${statusClass(chosen.status || 'OPEN')}">${escapeHtml(chosen.status || 'OPEN')}</span>`;
 }
 
 function renderCaseDetail() {
@@ -629,7 +668,7 @@ function renderCaseDetail() {
   detail.innerHTML = `
     <div class="detail-head">
       <div><span class="section-kicker">INVESTIGATION</span><h3>${escapeHtml(chosen.title || 'Untitled case')}</h3><p>${escapeHtml(chosen.description || 'No description provided.')}</p></div>
-      <div class="detail-actions"><span class="status-pill ${String(chosen.status || 'OPEN').toLowerCase()}">${escapeHtml(chosen.status || 'OPEN')}</span><button class="danger-button small" id="deleteCaseInline">Delete Case</button></div>
+      <div class="detail-actions"><span class="status-pill ${statusClass(chosen.status || 'OPEN')}">${escapeHtml(chosen.status || 'OPEN')}</span><button class="danger-button small" id="deleteCaseInline">Delete Case</button></div>
     </div>
     <div class="detail-stats"><div><span>Evidence</span><strong>${state.evidence.length}</strong></div><div><span>Case ID</span><strong class="mono">${escapeHtml(chosen.id)}</strong></div></div>
     <div class="evidence-toolbar"><div class="search-wrap"><span>⌕</span><input id="evidenceSearch" value="${escapeHtml(state.evidenceSearch)}" placeholder="Search evidence…"></div><select id="evidenceSort"><option value="newest" ${state.sort === 'newest' ? 'selected' : ''}>Newest first</option><option value="oldest" ${state.sort === 'oldest' ? 'selected' : ''}>Oldest first</option><option value="name" ${state.sort === 'name' ? 'selected' : ''}>File name</option></select></div>
@@ -674,13 +713,13 @@ function getFilteredEvidence() {
 
 function renderEvidenceRow(item) {
   const cached = state.analysis && state.analysis.evidenceId === item.id ? state.analysis : null;
-  const result = cached ? normalizeResult(cached.result) : 'NOT ANALYZED';
+  const result = cached ? (hasCurrentAssessment(cached) ? normalizeResult(cached.result) : (cached.result === 'NOT ANALYZED' ? 'NOT ANALYZED' : 'INCONCLUSIVE')) : 'NOT ANALYZED';
   const cls = cached ? resultClass(result) : 'pending';
   return `
     <article class="evidence-row ${state.selectedEvidenceId === item.id ? 'selected' : ''}" data-evidence-id="${escapeHtml(item.id)}">
       <div class="evidence-thumb">${fileTypeBadge(item.fileType || item.fileName)}</div>
       <div class="evidence-main"><strong>${escapeHtml(item.fileName || 'Unnamed evidence')}</strong><span>${escapeHtml(item.fileType || 'Unknown type')} · ${formatBytes(item.fileSize)}</span><small>${escapeHtml(item.uploadedAt || 'Upload time unavailable')}</small></div>
-      <div class="evidence-result ${cls}"><strong>${escapeHtml(result)}</strong><span>${cached ? formatScore(cached.finalScore) : '—'}</span></div>
+      <div class="evidence-result ${cls}"><strong>${escapeHtml(result)}</strong><span>${hasCurrentAssessment(cached) ? formatScore(cached.finalScore) : '—'}</span></div>
       <div class="evidence-actions"><button class="icon-action" title="Open analysis">→</button><button class="icon-action danger" title="Delete evidence" data-delete-evidence="${escapeHtml(item.id)}">×</button></div>
     </article>
   `;
@@ -704,8 +743,10 @@ async function selectEvidence(evidenceId, navigateToAnalysis = true) {
   if (navigateToAnalysis) navigate('analysis');
   try {
     const analysis = await request(`/api/analysis/${encodeURIComponent(evidenceId)}`);
+    if (state.selectedEvidenceId !== evidenceId) return;
     state.analysis = analysis;
   } catch {
+    if (state.selectedEvidenceId !== evidenceId) return;
     state.analysis = { evidenceId, result: 'NOT ANALYZED', finalScore: null };
   }
   renderAnalysis();
@@ -731,7 +772,9 @@ function renderAnalysis() {
   const evidence = state.selectedEvidence;
   const analysis = state.analysis || {};
   const hasAnalysis = Boolean(analysis.result && analysis.result !== 'NOT ANALYZED');
-  const modelAvailable = analysis.truForAvailable === true;
+  const modelAvailable = hasCurrentAssessment(analysis);
+  const legacy = isLegacyCombined(analysis);
+  const assessmentNotes = legacy ? "This result predates the ELA scoring correction. Re-run analysis before interpreting it." : analysis.explanation;
   // Legacy database rows may say LIKELY_AUTHENTIC based on ELA only. Never
   // show that as an authenticity verdict unless a model actually ran.
   const result = !hasAnalysis ? 'NOT ANALYZED' : (modelAvailable ? normalizeResult(analysis.result) : 'INCONCLUSIVE');
@@ -744,19 +787,19 @@ function renderAnalysis() {
   view.innerHTML = `
     <div class="analysis-header">
       <div><span class="section-kicker">SELECTED EVIDENCE</span><h3>${escapeHtml(evidence.fileName || 'Unnamed evidence')}</h3><p class="mono">${escapeHtml(evidence.id || '')}</p></div>
-      <div class="analysis-header-actions"><span class="risk-badge ${risk.toLowerCase()}">${escapeHtml(risk)}</span><button class="primary-button" id="reanalyzeButton">${analysis.result && analysis.result !== 'NOT ANALYZED' ? 'Re-run Analysis' : 'Run Analysis'}</button><button class="secondary-button" id="reportButton">Download PDF</button><button class="danger-button small" id="deleteEvidenceTop">Delete Evidence</button></div>
+      <div class="analysis-header-actions"><span class="risk-badge ${statusClass(risk)}">${escapeHtml(risk)}</span><button class="primary-button" id="reanalyzeButton">${analysis.result && analysis.result !== 'NOT ANALYZED' ? 'Re-run Analysis' : 'Run Analysis'}</button><button class="secondary-button" id="reportButton">Download PDF</button><button class="danger-button small" id="deleteEvidenceTop">Delete Evidence</button></div>
     </div>
 
     <div class="result-hero ${cls}">
-      <div><span class="muted-label">${modelAvailable ? 'MODEL-ASSISTED FORENSIC ASSESSMENT' : 'PRELIMINARY FORENSIC SCREENING'}</span><strong>${escapeHtml(result)}</strong><p>${escapeHtml(analysis.explanation || 'No explanation available yet.')}</p></div>
-      <div class="hero-score"><span>Final Authenticity · TruFor 75% + ELA 25%</span><strong>${modelScore}</strong></div>
+      <div><span class="muted-label">${modelAvailable ? 'MODEL-ASSISTED FORENSIC ASSESSMENT' : 'PRELIMINARY FORENSIC SCREENING'}</span><strong>${escapeHtml(result)}</strong><p>${escapeHtml(assessmentNotes || 'No explanation available yet.')}</p></div>
+      <div class="hero-score"><span>${scoringLabel(analysis)}</span><strong>${modelScore}</strong></div>
     </div>
 
     <div class="metric-grid">
-      <div class="metric-card"><span>TruFor Authenticity · 75%</span><strong>${truforAuthenticity}</strong><small>Primary AI signal · (1 − native TruFor score) × 100</small></div>
-      <div class="metric-card"><span>ELA Supporting Score · 25%</span><strong>${formatScore(analysis.elaScore)}</strong><small>${escapeHtml(elaFinding)} · supporting signal</small></div>
+      <div class="metric-card"><span>TruFor Authenticity${modelAvailable && analysis.elaSupported ? ' · 75%' : ''}</span><strong>${truforAuthenticity}</strong><small>Primary AI signal · (1 − native TruFor score) × 100</small></div>
+      <div class="metric-card"><span>ELA Supporting Score${modelAvailable && analysis.elaSupported ? ' · 25%' : ''}</span><strong>${legacy ? 'N/A' : formatScore(analysis.elaScore)}</strong><small>${escapeHtml(elaFinding)} · supporting signal</small></div>
       <div class="metric-card"><span>Metadata Context</span><strong>Not scored</strong><small>Reported separately; excluded from final authenticity score</small></div>
-      <div class="metric-card"><span>TruFor confidence</span><strong>${formatPercent(analysis.truForConfidence)}</strong><small>${escapeHtml(analysis.truForStatus || 'TruFor not available')}</small></div>
+      <div class="metric-card"><span>TruFor confidence</span><strong>${modelAvailable ? formatPercent(analysis.truForConfidence) : 'N/A'}</strong><small>${escapeHtml(legacy ? 'Re-run legacy assessment' : analysis.truForStatus || 'TruFor not available')}</small></div>
     </div>
 
     <div class="tab-bar">
@@ -769,21 +812,21 @@ function renderAnalysis() {
 
     <div class="tab-panel active" data-tab-panel="overview">
       <div class="overview-grid">
-        <div class="artifact-card"><div class="artifact-top"><span>Evidence</span><span class="tag">SOURCE</span></div><div class="artifact-body"><div class="data-line"><span>File type</span><strong>${escapeHtml(evidence.fileType || 'Unknown')}</strong></div><div class="data-line"><span>Size</span><strong>${formatBytes(evidence.fileSize)}</strong></div><div class="data-line"><span>Uploaded</span><strong>${escapeHtml(evidence.uploadedAt || '—')}</strong></div><div class="data-line"><span>Case</span><strong>${escapeHtml((state.cases.find((c) => c.id === evidence.caseId)?.title) || evidence.caseId || '—')}</strong></div></div></div>
+        <div class="artifact-card"><div class="artifact-top"><span>Evidence</span><span class="tag">SOURCE</span></div><div class="artifact-body"><div class="data-line"><span>File type</span><strong>${escapeHtml(evidence.fileType || 'Unknown')}</strong></div><div class="data-line"><span>Size</span><strong>${formatBytes(evidence.fileSize)}</strong></div><div class="data-line"><span>SHA-256</span><strong class="mono" style="overflow-wrap:anywhere">${escapeHtml(evidence.sha256 || 'Not recorded (legacy)')}</strong></div><div class="data-line"><span>Uploaded</span><strong>${escapeHtml(evidence.uploadedAt || '—')}</strong></div><div class="data-line"><span>Case</span><strong>${escapeHtml((state.cases.find((c) => c.id === evidence.caseId)?.title) || evidence.caseId || '—')}</strong></div></div></div>
         <div class="artifact-card original-evidence-card"><div class="artifact-top"><span>Original evidence image</span><span class="tag">SOURCE FILE</span></div><div class="artifact-body original-image-body"><div class="original-image-preview-frame"><img class="evidence-original-preview" data-api-asset="/api/evidence/original/${encodeURIComponent(evidence.id)}?t=${Date.now()}" alt="Original evidence — full image" loading="eager" decoding="async" style="display:block!important;width:100%!important;height:auto!important;max-width:100%!important;max-height:520px!important;object-fit:contain!important;object-position:center center!important;aspect-ratio:auto!important;" onload="const d=this.closest('.original-image-body')?.querySelector('.original-image-dimensions');if(d)d.textContent=this.naturalWidth+' × '+this.naturalHeight+' px'" onerror="this.classList.add('image-error')"></div><div class="original-image-caption">Complete source image · <span class="original-image-dimensions">dimensions shown after loading</span> · <a data-api-asset-link="/api/evidence/original/${encodeURIComponent(evidence.id)}">Open original file</a></div></div></div>
-        <div class="artifact-card"><div class="artifact-top"><span>Assessment notes</span><span class="tag">INTERPRETATION</span></div><div class="artifact-body"><p class="long-text">${escapeHtml(analysis.explanation || 'No explanation available.')}</p></div></div>
+        <div class="artifact-card"><div class="artifact-top"><span>Assessment notes</span><span class="tag">INTERPRETATION</span></div><div class="artifact-body"><p class="long-text">${escapeHtml(assessmentNotes || 'No explanation available.')}</p></div></div>
       </div>
     </div>
 
     <div class="tab-panel" data-tab-panel="metadata"><div id="metadataPanel" class="metadata-grid-large"><div class="loading-card small"><div class="spinner"></div><span>Loading metadata…</span></div></div></div>
 
     <div class="tab-panel" data-tab-panel="ela">
-      ${analysis.elaSupported ? `<div class="visual-card"><div class="visual-copy"><span class="section-kicker">ERROR LEVEL ANALYSIS</span><h3>ELA supporting visualization</h3><p>ELA highlights JPEG recompression differences only. A clean ELA result does not mean the image is authentic, and an anomaly does not prove editing.</p></div><img data-api-asset="/api/evidence/ela/${encodeURIComponent(evidence.id)}?t=${Date.now()}" alt="ELA visualization" onerror="this.classList.add('image-error')"></div>` : `<div class="empty-state small"><h4>ELA is not available for this image</h4><p>The current ELA implementation supports JPEG files. Metadata extraction and the optional TruFor integration can still be reviewed.</p></div>`}
+      ${analysis.elaSupported && !legacy ? `<div class="visual-card"><div class="visual-copy"><span class="section-kicker">ERROR LEVEL ANALYSIS</span><h3>ELA supporting visualization</h3><p>ELA highlights JPEG recompression differences only. A clean ELA result does not mean the image is authentic, and an anomaly does not prove editing.</p></div><img data-api-asset="/api/evidence/ela/${encodeURIComponent(evidence.id)}?t=${Date.now()}" alt="ELA visualization" onerror="this.classList.add('image-error')"></div>` : `<div class="empty-state small"><h4>ELA is not available for this image</h4><p>The current ELA implementation supports JPEG files. Metadata extraction and the optional TruFor integration can still be reviewed.</p></div>`}
     </div>
 
     <div class="tab-panel" data-tab-panel="trufor">
-      <div class="artifact-card"><div class="artifact-top"><span>TruFor model status</span><span class="tag">EXISTING MODEL</span></div><div class="artifact-body"><strong>${analysis.truForAvailable ? 'TruFor ran successfully' : 'TruFor did not produce a result'}</strong><p class="long-text">${escapeHtml(analysis.truForStatus || 'Run analysis to generate the TruFor localization map.')}</p>${analysis.truForAvailable ? `<div class="data-line"><span>Native TruFor score</span><strong>${formatScore(100 - Number(analysis.truForAuthenticity))}</strong></div><div class="data-line"><span>TruFor authenticity indicator</span><strong>${formatScore(analysis.truForAuthenticity)}</strong></div><div class="data-line"><span>Model confidence</span><strong>${formatPercent(analysis.truForConfidence)}</strong></div>` : ''}</div></div>
-      ${analysis.truForAvailable ? `
+      <div class="artifact-card"><div class="artifact-top"><span>TruFor model status</span><span class="tag">EXISTING MODEL</span></div><div class="artifact-body"><strong>${modelAvailable ? 'TruFor ran successfully' : 'TruFor did not produce a result'}</strong><p class="long-text">${escapeHtml(analysis.truForStatus || 'Run analysis to generate the TruFor localization map.')}</p>${modelAvailable ? `<div class="data-line"><span>Native TruFor score</span><strong>${formatScore(100 - Number(analysis.truForAuthenticity))}</strong></div><div class="data-line"><span>TruFor authenticity indicator</span><strong>${formatScore(analysis.truForAuthenticity)}</strong></div><div class="data-line"><span>Model confidence</span><strong>${formatPercent(analysis.truForConfidence)}</strong></div>` : ''}</div></div>
+      ${modelAvailable ? `
         <section class="trufor-preview-section" aria-label="TruFor model visual outputs">
           <div class="trufor-preview-heading">
             <div>
@@ -820,7 +863,7 @@ function renderAnalysis() {
       ` : `<div class="empty-state small"><h4>TruFor heatmap not available</h4><p>TruFor has not produced saved visualization files for this evidence. Re-run analysis and check the backend log if the images are still unavailable.</p></div>`}
     </div>
 
-    <div class="tab-panel" data-tab-panel="report"><div class="report-callout"><div><span class="section-kicker">FORMAL REPORT</span><h3>Generate a complete forensic PDF</h3><p>The PDF includes evidence details, metadata as context, the original image, ELA supporting visualization, the TruFor localization heatmap, confidence map, and the original 75% TruFor + 25% ELA calculation.</p></div><button class="primary-button" id="reportButtonSecondary">Generate PDF</button></div></div>
+    <div class="tab-panel" data-tab-panel="report"><div class="report-callout"><div><span class="section-kicker">FORMAL REPORT</span><h3>Generate a complete forensic PDF</h3><p>The PDF includes evidence details, metadata as context, the original image, ELA supporting visualization, the TruFor localization heatmap, confidence map, and the applicable scoring method when a complete assessment exists.</p></div><button class="primary-button" id="reportButtonSecondary">Generate PDF</button></div></div>
   `;
 
   bindAnalysisTabs();
@@ -844,9 +887,11 @@ function bindAnalysisTabs() {
 async function loadMetadata(evidenceId) {
   try {
     const metadata = await request(`/api/evidence/metadata/${encodeURIComponent(evidenceId)}`);
+    if (state.selectedEvidenceId !== evidenceId) return;
     state.metadata = metadata && typeof metadata === 'object' ? metadata : {};
     renderMetadataPanel();
   } catch {
+    if (state.selectedEvidenceId !== evidenceId) return;
     state.metadata = {};
     renderMetadataPanel('Metadata unavailable.');
   }
@@ -963,25 +1008,25 @@ async function uploadEvidence() {
     const evidence = await request('/api/evidence/upload', { method: 'POST', body: form });
     if (!evidence?.id) throw new Error('Upload succeeded but no evidence ID was returned.');
 
-    progress.textContent = 'Running image screening and metadata extraction…';
-    const analysis = await request(`/api/analysis/${encodeURIComponent(evidence.id)}`, { method: 'POST' });
-
     state.evidence.unshift(evidence);
     state.selectedEvidenceId = evidence.id;
     state.selectedEvidence = evidence;
-    state.analysis = analysis;
-    state.file = null;
+    state.analysis = null;
+    showFile(null);
     qs('#fileInput').value = '';
-    qs('#selectedFile').textContent = 'No file selected';
-    qs('#uploadPreview').innerHTML = '';
-    qs('#uploadPreview').classList.add('hidden');
-    progress.textContent = 'Analysis completed successfully.';
+    renderCaseDetail();
+    renderAnalysis();
+    progress.textContent = 'Evidence uploaded. Running image screening…';
+    const analysis = await request(`/api/analysis/${encodeURIComponent(evidence.id)}`, { method: 'POST' });
+    state.analysis = analysis;
+    const complete = hasCurrentAssessment(analysis);
+    progress.textContent = complete ? 'Analysis completed successfully.' : 'Evidence saved. Assessment inconclusive; review the analysis status.';
 
     renderCaseDetail();
     renderAnalysis();
     loadMetadata(evidence.id);
     await loadDashboard();
-    showToast('Evidence analyzed successfully.', 'success');
+    showToast(complete ? 'Evidence analyzed successfully.' : 'Evidence saved; assessment inconclusive.', complete ? 'success' : 'info');
   } catch (error) {
     progress.textContent = error.message;
     showToast(error.message, 'error');
@@ -997,11 +1042,14 @@ async function runAnalysis(evidenceId) {
     button.textContent = 'Analyzing…';
   }
   try {
-    state.analysis = await request(`/api/analysis/${encodeURIComponent(evidenceId)}`, { method: 'POST' });
+    const result = await request(`/api/analysis/${encodeURIComponent(evidenceId)}`, { method: 'POST' });
+    if (state.selectedEvidenceId !== evidenceId) return;
+    state.analysis = result;
     renderAnalysis();
     await loadMetadata(evidenceId);
     await Promise.allSettled([loadDashboard(), loadCases()]);
-    showToast('Evidence analysis completed.', 'success');
+    const complete = hasCurrentAssessment(state.analysis);
+    showToast(complete ? 'Evidence analysis completed.' : 'Assessment inconclusive; review the analysis status.', complete ? 'success' : 'info');
   } catch (error) {
     showToast(error.message || 'Evidence analysis failed.', 'error');
   } finally {
@@ -1019,12 +1067,7 @@ async function downloadReport() {
   }
   try {
     showToast('Generating forensic PDF…');
-    const report = await request(`/api/report/${encodeURIComponent(state.selectedEvidenceId)}`);
-    const response = await authorizedFetch('/api/pdf/report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(report)
-    });
+    const response = await authorizedFetch(`/api/pdf/report/${encodeURIComponent(state.selectedEvidenceId)}`);
     if (!response.ok) throw new Error(`PDF generation failed (${response.status})`);
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -1042,6 +1085,8 @@ async function downloadReport() {
 }
 
 function showFile(file) {
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = '';
   state.file = file;
   qs('#selectedFile').textContent = file ? `${file.name} · ${formatBytes(file.size)}` : 'No file selected';
   const preview = qs('#uploadPreview');
@@ -1051,13 +1096,13 @@ function showFile(file) {
     return;
   }
   const url = URL.createObjectURL(file);
+  previewUrl = url;
   preview.innerHTML = `<img src="${url}" alt="Selected evidence preview"><button type="button" class="preview-clear" id="clearPreview">Remove</button>`;
   preview.classList.remove('hidden');
   qs('#clearPreview').addEventListener('click', () => {
     state.file = null;
     qs('#fileInput').value = '';
     showFile(null);
-    URL.revokeObjectURL(url);
   });
 }
 

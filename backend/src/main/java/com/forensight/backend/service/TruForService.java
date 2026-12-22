@@ -1,9 +1,6 @@
 package com.forensight.backend.service;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -22,14 +19,18 @@ public class TruForService {
     private final boolean enabled;
     private final String python;
     private final String bridgePath;
+    private final int timeoutSeconds;
 
     public TruForService(
             @Value("${forensight.trufor.enabled:false}") boolean enabled,
             @Value("${forensight.trufor.python:python3}") String python,
-            @Value("${forensight.trufor.bridge:}") String bridgePath) {
+            @Value("${forensight.trufor.bridge:}") String bridgePath,
+            @Value("${forensight.trufor.timeout-seconds:105}") int timeoutSeconds) {
         this.enabled = enabled;
         this.python = python;
         this.bridgePath = bridgePath;
+        if (timeoutSeconds < 1) throw new IllegalArgumentException("TruFor timeout must be positive.");
+        this.timeoutSeconds = timeoutSeconds;
     }
 
     public boolean isEnabled() { return enabled; }
@@ -54,47 +55,67 @@ public class TruForService {
         command.add(imagePath);
         command.add(evidenceId == null ? "evidence" : evidenceId);
 
-        ProcessBuilder builder = new ProcessBuilder(command);
-        builder.redirectErrorStream(true);
-        Process process = builder.start();
-        StringBuilder output = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) output.append(line).append('\n');
-        }
-
-        boolean finished;
+        Path scratch = Files.createTempDirectory("forensight-trufor-");
+        boolean success = false;
         try {
-            finished = process.waitFor(105, TimeUnit.SECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                throw new IOException("TruFor timed out before the Vercel request deadline.");
+            Path logFile = scratch.resolve("bridge.log");
+            ProcessBuilder builder = new ProcessBuilder(command);
+            builder.environment().put("TRUFOR_OUTPUT_DIR", scratch.toString());
+            builder.redirectErrorStream(true);
+            builder.redirectOutput(logFile.toFile());
+            Process process = builder.start();
+            try {
+                if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                    stopTree(process);
+                    throw new IOException("TruFor timed out after " + timeoutSeconds + " seconds.");
+                }
+            } catch (InterruptedException ex) {
+                stopTree(process);
+                Thread.currentThread().interrupt();
+                throw new IOException("TruFor process was interrupted.", ex);
             }
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            process.destroyForcibly();
-            throw new IOException("TruFor process was interrupted.", ex);
+            if (Files.size(logFile) > 2_000_000) throw new IOException("TruFor output exceeded the log limit.");
+            String log = Files.readString(logFile);
+            if (process.exitValue() != 0) {
+                throw new IOException("TruFor bridge failed (exit " + process.exitValue() + ").");
+            }
+
+            double score = parseDouble(log, "Score:");
+            double confidence = parseDouble(log, "Confidence:");
+            String heatmap = parseText(log, "Heatmap:");
+            String confidenceMap = parseText(log, "ConfidenceMap:");
+            String npz = parseText(log, "NPZ:");
+
+            validateRange(score, "TruFor score");
+            validateRange(confidence, "TruFor confidence");
+            requireFile(heatmap, "TruFor localization heatmap", scratch);
+            requireFile(confidenceMap, "TruFor confidence map", scratch);
+            requireFile(npz, "TruFor NPZ output", scratch);
+
+            TruForResult result = new TruForResult(score, confidence, heatmap, confidenceMap, npz, log);
+            result.scratch = scratch;
+            success = true;
+            return Optional.of(result);
+        } finally {
+            if (!success) deleteScratch(scratch);
         }
+    }
 
-        String log = output.toString();
-        if (process.exitValue() != 0) {
-            throw new IOException("TruFor bridge failed (exit " + process.exitValue() + "):\n" + log);
-        }
+    private static void stopTree(Process process) {
+        process.descendants().forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
+        try { process.waitFor(2, TimeUnit.SECONDS); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+    }
 
-        double score = parseDouble(log, "Score:");
-        double confidence = parseDouble(log, "Confidence:");
-        String heatmap = parseText(log, "Heatmap:");
-        String confidenceMap = parseText(log, "ConfidenceMap:");
-        String npz = parseText(log, "NPZ:");
-
-        validateRange(score, "TruFor score");
-        validateRange(confidence, "TruFor confidence");
-        requireFile(heatmap, "TruFor localization heatmap");
-        requireFile(confidenceMap, "TruFor confidence map");
-        requireFile(npz, "TruFor NPZ output");
-
-        return Optional.of(new TruForResult(score, confidence, heatmap, confidenceMap, npz, log));
+    private static void deleteScratch(Path scratch) {
+        if (scratch == null) return;
+        try (var paths = Files.walk(scratch)) {
+            paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                try { Files.deleteIfExists(path); }
+                catch (IOException ex) { path.toFile().deleteOnExit(); }
+            });
+        } catch (IOException ex) { scratch.toFile().deleteOnExit(); }
     }
 
     private double parseDouble(String text, String label) throws IOException {
@@ -117,13 +138,16 @@ public class TruForService {
         }
     }
 
-    private void requireFile(String value, String label) throws IOException {
-        if (value.isBlank() || !Files.isRegularFile(Paths.get(value))) {
+    private void requireFile(String value, String label, Path scratch) throws IOException {
+        if (value.isBlank() || !Files.isRegularFile(Paths.get(value))
+                || !Paths.get(value).toRealPath().startsWith(scratch.toRealPath())) {
             throw new IOException(label + " was not created: " + value);
         }
     }
 
-    public static class TruForResult {
+    public static class TruForResult implements AutoCloseable {
+        private Path scratch;
+        @Override public void close() { deleteScratch(scratch); }
         private final double score;
         private final double confidence;
         private final String heatmapPath;

@@ -9,6 +9,12 @@ on:
       - "Dockerfile"
       - "README.md"
       - ".github/workflows/build-and-deploy.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - "backend/**"
+      - ".github/workflows/build-and-deploy.yml"
   workflow_dispatch:
 
 permissions:
@@ -37,6 +43,9 @@ jobs:
       - name: Install frontend packages
         working-directory: frontend
         run: npm ci
+      - name: Test frontend
+        working-directory: frontend
+        run: npm test
       - name: Build frontend
         working-directory: frontend
         env:

@@ -1,13 +1,11 @@
 package com.forensight.backend.service;
 
-import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
-import javax.imageio.ImageIO;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -58,12 +56,13 @@ public class EvidenceService {
             throw new IllegalArgumentException("Only JPG, JPEG, and PNG images are supported.");
         }
 
-        BufferedImage decoded;
+        // Validate actual contents and dimension bounds before decoding.
         try (var input = file.getInputStream()) {
-            decoded = ImageIO.read(input);
+            ImageValidation.validate(input, jpeg);
         }
-        if (decoded == null) {
-            throw new IllegalArgumentException("The selected file is not a readable JPG, JPEG, or PNG image.");
+        String sha256;
+        try (var input = file.getInputStream()) {
+            sha256 = EvidenceDigest.sha256(input);
         }
 
         String contentType = jpeg ? "image/jpeg" : "image/png";
@@ -74,10 +73,12 @@ public class EvidenceService {
 
         Evidence evidence = new Evidence(caseId, safeName, contentType, file.getSize(),
                 fileReference, LocalDateTime.now());
+        evidence.setSha256(sha256);
         try {
             return evidenceRepository.save(evidence);
         } catch (RuntimeException exception) {
-            fileStorage.delete(fileReference);
+            try { fileStorage.delete(fileReference); }
+            catch (IOException | RuntimeException cleanup) { exception.addSuppressed(cleanup); }
             throw exception;
         }
     }

@@ -13,9 +13,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class HealthController {
 
     private final MongoTemplate mongoTemplate;
+    private final com.forensight.backend.service.TruForService truFor;
 
-    public HealthController(MongoTemplate mongoTemplate) {
+    public HealthController(MongoTemplate mongoTemplate, com.forensight.backend.service.TruForService truFor) {
         this.mongoTemplate = mongoTemplate;
+        this.truFor = truFor;
     }
 
     /**
@@ -30,13 +32,15 @@ public class HealthController {
             return ResponseEntity.ok(Map.of(
                     "status", "UP",
                     "service", "ForenSight AI Backend",
-                    "database", "UP"
+                    "database", "UP",
+                    "trufor", truFor.isEnabled() ? "CONFIGURED" : "DISABLED"
             ));
         } catch (Exception exception) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                     "status", "DOWN",
                     "service", "ForenSight AI Backend",
-                    "database", "UNAVAILABLE"
+                    "database", "UNAVAILABLE",
+                    "trufor", truFor.isEnabled() ? "CONFIGURED" : "DISABLED"
             ));
         }
     }

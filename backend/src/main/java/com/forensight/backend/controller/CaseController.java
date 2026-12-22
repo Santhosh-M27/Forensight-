@@ -19,8 +19,12 @@ public class CaseController {
 
     // Create a new case
     @PostMapping
-    public ResponseEntity<Case> createCase(@RequestBody Case caseData) {
-        return ResponseEntity.ok(caseService.createCase(caseData));
+    public ResponseEntity<?> createCase(@RequestBody Case caseData) {
+        try {
+            return ResponseEntity.ok(caseService.createCase(caseData));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(java.util.Map.of("message", ex.getMessage()));
+        }
     }
 
     // Get all cases

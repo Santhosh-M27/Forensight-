@@ -66,7 +66,7 @@ public class EvidenceViewController {
         if (reference == null || reference.isBlank()) return ResponseEntity.notFound().build();
         try {
             byte[] bytes = fileStorage.readAllBytes(reference);
-            return ResponseEntity.ok().contentType(mediaType).contentLength(bytes.length).body(bytes);
+            return ResponseEntity.ok().header("Cache-Control", "no-store").contentType(mediaType).contentLength(bytes.length).body(bytes);
         } catch (IOException exception) {
             return ResponseEntity.notFound().build();
         }

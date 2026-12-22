@@ -20,6 +20,7 @@ import com.mongodb.client.gridfs.model.GridFSFile;
 public class EvidenceFileStorageService {
     private static final String PREFIX = "gridfs:";
     private final GridFsTemplate gridFsTemplate;
+    private final Path legacyRoot = Paths.get("uploads").toAbsolutePath().normalize();
 
     public EvidenceFileStorageService(GridFsTemplate gridFsTemplate) {
         this.gridFsTemplate = gridFsTemplate;
@@ -45,7 +46,7 @@ public class EvidenceFileStorageService {
     public byte[] readAllBytes(String reference) throws IOException {
         if (reference == null || reference.isBlank()) throw new IOException("File reference is empty.");
         if (!reference.startsWith(PREFIX)) {
-            Path legacyPath = Paths.get(reference).toAbsolutePath().normalize();
+            Path legacyPath = resolveLegacyPath(reference);
             if (!Files.isRegularFile(legacyPath)) {
                 throw new IOException("Legacy local file is no longer available: " + reference);
             }
@@ -75,7 +76,7 @@ public class EvidenceFileStorageService {
         try {
             Files.write(temp, readAllBytes(reference));
             return temp;
-        } catch (IOException exception) {
+        } catch (IOException | RuntimeException exception) {
             Files.deleteIfExists(temp);
             throw exception;
         }
@@ -87,7 +88,7 @@ public class EvidenceFileStorageService {
             gridFsTemplate.delete(Query.query(Criteria.where("_id").is(parseId(reference))));
             return;
         }
-        Path legacyPath = Paths.get(reference).toAbsolutePath().normalize();
+        Path legacyPath = resolveLegacyPath(reference);
         if (Files.isRegularFile(legacyPath)) Files.deleteIfExists(legacyPath);
     }
 
@@ -95,6 +96,19 @@ public class EvidenceFileStorageService {
         if (path == null) return;
         try { Files.deleteIfExists(path); }
         catch (IOException ignored) { path.toFile().deleteOnExit(); }
+    }
+
+    private Path resolveLegacyPath(String reference) throws IOException {
+        Path candidate;
+        try { candidate = Paths.get(reference).toAbsolutePath().normalize(); }
+        catch (java.nio.file.InvalidPathException ex) { throw new IOException("Invalid legacy reference.", ex); }
+        if (!candidate.startsWith(legacyRoot) || !Files.exists(candidate)) {
+            throw new IOException("Legacy reference is not an available file under uploads.");
+        }
+        Path realRoot = legacyRoot.toRealPath();
+        Path realFile = candidate.toRealPath();
+        if (!realFile.startsWith(realRoot)) throw new IOException("Legacy reference escapes uploads.");
+        return realFile;
     }
 
     private ObjectId parseId(String reference) throws IOException {

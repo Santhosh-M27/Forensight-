@@ -2,6 +2,7 @@ package com.forensight.backend.service;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.util.Map;
@@ -23,6 +24,7 @@ import com.forensight.backend.repository.EvidenceRepository;
  */
 @Service
 public class AnalysisService {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(AnalysisService.class);
     private static final double TRUFOR_WEIGHT = 0.75;
     private static final double ELA_WEIGHT = 0.25;
 
@@ -55,32 +57,47 @@ public class AnalysisService {
         Path elaTemp = null;
         Path heatmapTemp = null;
         Path confidenceTemp = null;
-        Path npzTemp = null;
+        TruForService.TruForResult truFor = null;
+        String heatmapReference = null;
+        String confidenceReference = null;
+        String elaReference = null;
+        ElaAnalysisService.ElaResult ela = null;
 
         try {
-            originalTemp = fileStorage.materialize(evidence.getFilePath(), evidence.getFileName());
-            String originalPath = originalTemp.toString();
-
-            Map<String, String> metadata = metadataService.extractMetadata(originalPath);
-            evidence.setMetadata(metadata);
-
-            // Remove old generated artefacts so a failed rerun cannot display stale maps.
-            deleteOldArtifact(evidence.getElaPath());
-            deleteOldArtifact(evidence.getTruforPath());
-            deleteOldArtifact(evidence.getTruforConfidencePath());
+            String oldEla = evidence.getElaPath();
+            String oldHeatmap = evidence.getTruforPath();
+            String oldConfidence = evidence.getTruforConfidencePath();
             evidence.setElaPath(null);
+            evidence.setMetadata(null);
             evidence.setTruforPath(null);
             evidence.setTruforConfidencePath(null);
             evidenceRepository.save(evidence);
+            deleteOldArtifact(oldEla);
+            deleteOldArtifact(oldHeatmap);
+            deleteOldArtifact(oldConfidence);
 
-            ElaAnalysisService.ElaResult ela = elaAnalysisService.analyze(originalPath);
+            originalTemp = fileStorage.materialize(evidence.getFilePath(), evidence.getFileName());
+            String originalPath = originalTemp.toString();
+            try (var input = Files.newInputStream(originalTemp)) {
+                if (evidence.getSha256() != null
+                        && !evidence.getSha256().equals(EvidenceDigest.sha256(input))) {
+                    throw new IOException("Stored evidence differs from its upload SHA-256.");
+                }
+            }
+            try (var input = Files.newInputStream(originalTemp)) {
+                ImageValidation.validate(input, "image/jpeg".equalsIgnoreCase(evidence.getFileType()));
+            }
+            Map<String, String> metadata = metadataService.extractMetadata(originalPath);
+            evidence.setMetadata(metadata);
+
+            ela = elaAnalysisService.analyze(originalPath);
             boolean elaSupported = ela != null
                     && !"UNSUPPORTED".equalsIgnoreCase(ela.getResult())
                     && !"ERROR".equalsIgnoreCase(ela.getResult());
 
             if (elaSupported) {
                 elaTemp = Paths.get(elaAnalysisService.generateElaImage(originalPath, evidenceId));
-                String elaReference = fileStorage.save(elaTemp,
+                elaReference = fileStorage.save(elaTemp,
                         evidenceId + "_ela.jpg", "image/jpeg");
                 evidence.setElaPath(elaReference);
                 evidenceRepository.save(evidence);
@@ -91,15 +108,14 @@ public class AnalysisService {
             if (optional.isEmpty()) {
                 throw new IOException("TruFor is disabled. No original combined calculation was created.");
             }
-            TruForService.TruForResult truFor = optional.get();
+            truFor = optional.get();
 
             heatmapTemp = Paths.get(truFor.getHeatmapPath());
             confidenceTemp = Paths.get(truFor.getConfidenceMapPath());
-            npzTemp = Paths.get(truFor.getNpzPath());
 
-            String heatmapReference = fileStorage.save(heatmapTemp,
+            heatmapReference = fileStorage.save(heatmapTemp,
                     evidenceId + "_trufor_heatmap.png", "image/png");
-            String confidenceReference = fileStorage.save(confidenceTemp,
+            confidenceReference = fileStorage.save(confidenceTemp,
                     evidenceId + "_trufor_confidence.png", "image/png");
 
             evidence.setTruforPath(heatmapReference);
@@ -175,33 +191,47 @@ public class AnalysisService {
             result.setRiskLevel(riskLevel);
             result.setElaSupported(elaSupported);
             result.setAnalysisMethod(analysisMethod);
+            result.setScoringVersion(AnalysisResult.CURRENT_SCORING_VERSION);
             result.setTruForAvailable(true);
             result.setTruForAuthenticity(truForAuthenticity);
             result.setTruForConfidence(truFor.getConfidence());
-            result.setTruForStatus("TruFor executed successfully. Native localization heatmap and confidence map were saved in GridFS. To fit the free Vercel memory limit, TruFor inference used a proportional copy capped at 768 pixels on the longest side; the original-resolution source image was retained for ELA and metadata.");
+            String inputDimensions = truFor.getRawOutput().lines()
+                    .filter(line -> line.startsWith("Input image:")).findFirst().orElse("");
+            result.setTruForStatus("TruFor executed successfully; localization and confidence maps saved. "
+                    + inputDimensions + " Original source retained for ELA and metadata.");
             return analysisResultRepository.save(result);
 
-        } catch (IOException exception) {
-            evidence.setElaPath(null);
+        } catch (IOException | IllegalArgumentException exception) {
+            LOG.warn("Forensic analysis could not complete for evidence {}", evidenceId, exception);
+            deleteOldArtifact(heatmapReference);
+            deleteOldArtifact(confidenceReference);
             evidence.setTruforPath(null);
             evidence.setTruforConfidencePath(null);
+            // A successfully stored ELA artifact remains available as preliminary evidence.
+            evidence.setElaPath(elaReference);
             evidenceRepository.save(evidence);
 
+            boolean hasEla = elaReference != null && ela != null;
             AnalysisResult failed = new AnalysisResult();
             failed.setEvidenceId(evidenceId);
-            failed.setResult("ERROR");
+            failed.setResult("INCONCLUSIVE");
             failed.setConfidence(0.0);
-            failed.setExplanation("Unable to complete the TruFor + ELA forensic pipeline: "
-                    + exception.getMessage());
-            failed.setElaScore(null);
-            failed.setElaFinding("ERROR");
+            failed.setExplanation("The full model-assisted forensic assessment did not complete. "
+                    + (hasEla ? "ELA is available as preliminary context only. " : "")
+                    + "No final authenticity verdict was produced. Check evidence integrity and model configuration before retrying.");
+            failed.setElaScore(hasEla ? ela.getConfidence() * 100.0 : null);
+            failed.setElaFinding(hasEla ? ("SUSPICIOUS".equalsIgnoreCase(ela.getResult())
+                    ? "POSSIBLE_COMPRESSION_ANOMALY" : "NO_CLEAR_COMPRESSION_ANOMALY") : "ERROR");
             failed.setMetadataScore(null);
             failed.setFinalScore(null);
             failed.setRiskLevel("UNKNOWN");
-            failed.setElaSupported(false);
+            failed.setElaSupported(hasEla);
             failed.setAnalysisMethod("FAILED");
+            failed.setScoringVersion(AnalysisResult.CURRENT_SCORING_VERSION);
             failed.setTruForAvailable(false);
-            failed.setTruForStatus("TruFor did not produce a complete result and heatmap.");
+            failed.setTruForStatus(truForService.isEnabled()
+                    ? "TruFor did not produce a complete result and heatmap."
+                    : "TruFor is disabled.");
             failed.setAnalyzedAt(LocalDateTime.now());
             return analysisResultRepository.save(failed);
         } finally {
@@ -209,14 +239,14 @@ public class AnalysisService {
             fileStorage.deleteTemporary(elaTemp);
             fileStorage.deleteTemporary(heatmapTemp);
             fileStorage.deleteTemporary(confidenceTemp);
-            fileStorage.deleteTemporary(npzTemp);
+            if (truFor != null) truFor.close();
         }
     }
 
     private void deleteOldArtifact(String reference) {
         if (reference == null || reference.isBlank()) return;
         try { fileStorage.delete(reference); }
-        catch (IOException ignored) { /* A missing old artifact must not block a new run. */ }
+        catch (IOException | RuntimeException ex) { LOG.warn("Unable to remove obsolete analysis artifact", ex); }
     }
 
     public Optional<AnalysisResult> getAnalysis(String evidenceId) {

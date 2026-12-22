@@ -223,6 +223,10 @@ public class PdfService {
             );
 
 
+            addInformationRow(informationTable, "SHA-256 at upload",
+                    report.getSha256() == null ? "Not recorded (legacy evidence)" : report.getSha256(),
+                    labelFont, normalFont);
+
             String generatedAt =
                     LocalDateTime.now()
                             .format(
@@ -272,7 +276,7 @@ public class PdfService {
                             : String.format("%.2f%%", report.getTruForConfidence() * 100.0),
                     labelFont, normalFont);
             addInformationRow(summaryTable, "Scoring Formula",
-                    report.isElaSupported() ? "TruFor 75% + ELA 25%" : "TruFor only (ELA unavailable)",
+                    !report.isTruForAvailable() ? "Not applied (inconclusive)" : report.isElaSupported() ? "TruFor 75% + ELA 25%" : "TruFor only (ELA unavailable)",
                     labelFont, normalFont);
             addInformationRow(summaryTable, "Metadata",
                     "Context only; not included in the authenticity score", labelFont, normalFont);
